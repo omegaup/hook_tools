@@ -5,6 +5,8 @@
 
 from __future__ import print_function
 
+import os
+import tempfile
 import unittest
 
 from omegaup_hook_tools import linters
@@ -128,6 +130,24 @@ class TestLinters(unittest.TestCase):
             linter.run_one('test.php', b'<?php\necho array("foo");'),
             linters.SingleResult(b'<?php\necho [\'foo\'];\n', ['php']))
 
+        clean = b'<?php\necho [\'foo\'];\n'
+        unfixable = b'<?php\neval(\'return 1;\');\n'
+        results = linter.run_batch({
+            'clean.php': clean,
+            'src/fixable.php': b'<?php\necho array("foo");',
+            'unfixable.php': unfixable,
+        })
+        self.assertEqual(results['clean.php'],
+                         linters.SingleResult(clean, ['php']))
+        self.assertEqual(results['src/fixable.php'],
+                         linters.SingleResult(clean, ['php']))
+        error = results['unfixable.php']
+        assert isinstance(error, linters.LinterException)
+        self.assertFalse(error.fixable)
+        self.assertEqual(
+            [(d.filename, d.lineno, d.line) for d in error.diagnostics],
+            [('unfixable.php', 2, 'eval(\'return 1;\');')])
+
     def test_python(self) -> None:
         """Tests PythonLinter."""
 
@@ -168,6 +188,30 @@ class TestLinters(unittest.TestCase):
             ),
         ])
 
+
+    def test_python_mypy(self) -> None:
+        """Tests that PythonLinter checks all files with mypy."""
+
+        linter = linters.PythonLinter({'mypy': True})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            files = {
+                os.path.join(tmpdir, 'a', 'utils.py'): b'X: int = 1\n',
+                os.path.join(tmpdir, 'b', 'utils.py'): b'Y: int = "y"\n',
+                os.path.join(tmpdir, 'main.py'): b'Z: str = "z"\n',
+            }
+            for filename, contents in files.items():
+                os.makedirs(os.path.dirname(filename), exist_ok=True)
+                with open(filename, 'wb') as pyfile:
+                    pyfile.write(contents)
+
+            with self.assertRaisesRegex(linters.LinterException,
+                                        'Python lint errors') as lex:
+                linter.run_all(list(files), files.__getitem__)
+            self.assertEqual(
+                [(d.filename, d.lineno, d.line)
+                 for d in lex.exception.diagnostics],
+                [(os.path.join(tmpdir, 'b', 'utils.py'), 1, 'Y: int = "y"')])
 
 if __name__ == '__main__':
     unittest.main()
