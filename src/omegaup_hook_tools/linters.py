@@ -19,7 +19,7 @@ import sys
 import tempfile
 import threading
 from typing import (Any, Callable, Dict, List, Mapping, NamedTuple, Optional,
-                    Pattern, Text, Sequence, Tuple)
+                    Pattern, Text, Sequence, Tuple, Union)
 
 from . import git_tools
 
@@ -341,6 +341,10 @@ class Linter:
     '''An abstract Linter.'''
     # pylint: disable=R0903
 
+    # A batch linter implements run_batch(), which lints every file in a
+    # single call, and the runner calls it instead of run_one().
+    batch = False
+
     def __init__(self) -> None:
         pass
 
@@ -354,6 +358,18 @@ class Linter:
         '''Runs the linter against a subset of files.'''
         del filenames, contents_callback  # unused
         return MultipleResults(new_contents={}, original_contents={})
+
+    def run_batch(
+        self, files: Mapping[str, bytes]
+    ) -> Mapping[str, Union[SingleResult, LinterException]]:
+        '''Runs the linter against all |files| at once.'''
+        results: Dict[str, Union[SingleResult, LinterException]] = {}
+        for filename, contents in files.items():
+            try:
+                results[filename] = self.run_one(filename, contents)
+            except LinterException as lex:
+                results[filename] = lex
+        return results
 
     @property
     def name(self) -> Text:
@@ -801,9 +817,10 @@ class HTMLLinter(Linter):
 
 
 class PHPLinter(Linter):
-    '''Runs the PHP Code Beautifier.'''
-
+    '''Runs the PHP Code Sniffer and the PHP Code Beautifier.'''
     # pylint: disable=R0903
+
+    batch = True
 
     def __init__(self, options: Optional[Options] = None) -> None:
         super().__init__()
@@ -812,56 +829,105 @@ class PHPLinter(Linter):
             'standard',
             os.path.join(git_tools.HOOK_TOOLS_ROOT,
                          'data/phpcbf/Standards/OmegaUp/ruleset.xml'))
-        self.__common_args = ['--encoding=utf-8', f'--standard={standard}']
+        self.__common_args = [
+            '--encoding=utf-8',
+            f'--standard={standard}',
+            f'--parallel={os.cpu_count() or 1}',
+        ]
 
-    def run_one(self, filename: str, contents: bytes) -> SingleResult:
-        args = ([_which('phpcbf')] + self.__common_args
-                + [f'--stdin-path={filename}'])
+    def _phpcs(self, paths: Mapping[str, str],
+               files: Mapping[str, bytes]) -> Dict[str, List[Diagnostic]]:
+        '''Runs phpcs once and groups its diagnostics by filename.'''
+        args = ([_which('phpcs'), '-s', '-q', '--report=emacs']
+                + self.__common_args + list(paths))
         logging.debug('lint_php: Running %s', shlex.join(args))
         result = subprocess.run(args,
-                                input=contents,
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE,
                                 check=False)
-
-        if result.returncode != 0:
+        diagnostics: Dict[str, List[Diagnostic]] = {}
+        if result.returncode == 0:
+            return diagnostics
+        output = result.stdout.decode('utf-8', errors='replace')
+        for line in output.split('\n'):
+            match = _DIAGNOSTIC_RE.match(line.strip())
+            if not match or match.group(1) not in paths:
+                continue
+            filename = paths[match.group(1)]
+            lines = files[filename].decode('utf-8').split('\n')
+            lineno = int(match.group(2))
+            diagnostics.setdefault(filename, []).append(
+                Diagnostic(
+                    match.group(4),
+                    filename=filename,
+                    lineno=lineno,
+                    line=(lines[lineno - 1].rstrip()
+                          if lineno <= len(lines) else ''),
+                    col=int(match.group(3)) or None,
+                ))
+        if not diagnostics:
             logging.debug('lint_php: Return code %d, stderr = %s',
                           result.returncode, result.stderr)
-            if not result.stdout:
-                # phpcbf returns 1 if there was no change to the file. If there
-                # was an actual error, there won't be anything in stdout.
-                raise LinterException(result.stderr.decode('utf-8'))
-
-        new_contents = result.stdout
-
-        if new_contents != contents:
-            # If phpcbf was able to fix anything, let's go with that instead of
-            # running phpcs. Otherwise, phpcs will return non-zero and the
-            # suggestions won't be used.
-            return SingleResult(new_contents, ['php'])
-
-        # Even if phpcbf didn't find anything, phpcs might.
-        args = ([_which('phpcs'), '-s', '-q'] + self.__common_args
-                + [f'--stdin-path={filename}', '--report=emacs'])
-        logging.debug('lint_php: Running %s', shlex.join(args))
-        result = subprocess.run(args,
-                                input=contents,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE,
-                                check=False)
-
-        if result.returncode != 0:
-            logging.debug('lint_php: Return code %d, stdout = %s, stderr = %s',
-                          result.returncode, result.stdout, result.stderr)
             raise LinterException(
-                'phpcs lint errors',
-                fixable=False,
-                diagnostics=_process_diagnostics_output(
-                    filename,
-                    lines=contents.decode('utf-8').split('\n'),
-                    output=result.stdout.decode('utf-8').strip()))
+                result.stderr.decode('utf-8', errors='replace') or output)
+        return diagnostics
 
-        return SingleResult(new_contents, ['php'])
+    def run_batch(
+        self, files: Mapping[str, bytes]
+    ) -> Dict[str, Union[SingleResult, LinterException]]:
+        '''Runs phpcs on all files, then phpcbf on the files that fail.'''
+        results: Dict[str, Union[SingleResult, LinterException]] = {
+            filename: SingleResult(contents, ['php'])
+            for filename, contents in files.items()
+        }
+        with tempfile.TemporaryDirectory(prefix='php_linter_') as tmpdir:
+            tmpdir = os.path.realpath(tmpdir)
+            paths: Dict[str, str] = {}
+            for filename, contents in files.items():
+                path = os.path.join(tmpdir, filename)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, 'wb') as phpfile:
+                    phpfile.write(contents)
+                paths[path] = filename
+            diagnostics = self._phpcs(paths, files)
+            if not diagnostics:
+                return results
+            failing = [
+                path for path, filename in paths.items()
+                if filename in diagnostics
+            ]
+            args = [_which('phpcbf')] + self.__common_args + failing
+            logging.debug('lint_php: Running %s', shlex.join(args))
+            result = subprocess.run(args,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                    check=False)
+            # phpcbf returns 1 when it fixed something and 2 when it could not
+            # fix everything. Any other non-zero code is an error.
+            if result.returncode not in (0, 1, 2):
+                raise LinterException(
+                    result.stderr.decode('utf-8', errors='replace')
+                    or result.stdout.decode('utf-8', errors='replace'))
+            for path in failing:
+                filename = paths[path]
+                with open(path, 'rb') as phpfile:
+                    new_contents = phpfile.read()
+                if new_contents != files[filename]:
+                    # If phpcbf was able to fix anything, go with that. The
+                    # remaining phpcs errors show up after the fix is applied.
+                    results[filename] = SingleResult(new_contents, ['php'])
+                else:
+                    results[filename] = LinterException(
+                        'phpcs lint errors',
+                        fixable=False,
+                        diagnostics=diagnostics[filename])
+        return results
+
+    def run_one(self, filename: str, contents: bytes) -> SingleResult:
+        result = self.run_batch({filename: contents})[filename]
+        if isinstance(result, LinterException):
+            raise result
+        return result
 
     @property
     def name(self) -> Text:

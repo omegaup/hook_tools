@@ -128,6 +128,24 @@ class TestLinters(unittest.TestCase):
             linter.run_one('test.php', b'<?php\necho array("foo");'),
             linters.SingleResult(b'<?php\necho [\'foo\'];\n', ['php']))
 
+        clean = b'<?php\necho [\'foo\'];\n'
+        unfixable = b'<?php\neval(\'return 1;\');\n'
+        results = linter.run_batch({
+            'clean.php': clean,
+            'src/fixable.php': b'<?php\necho array("foo");',
+            'unfixable.php': unfixable,
+        })
+        self.assertEqual(results['clean.php'],
+                         linters.SingleResult(clean, ['php']))
+        self.assertEqual(results['src/fixable.php'],
+                         linters.SingleResult(clean, ['php']))
+        error = results['unfixable.php']
+        assert isinstance(error, linters.LinterException)
+        self.assertFalse(error.fixable)
+        self.assertEqual(
+            [(d.filename, d.lineno, d.line) for d in error.diagnostics],
+            [('unfixable.php', 2, 'eval(\'return 1;\');')])
+
     def test_python(self) -> None:
         """Tests PythonLinter."""
 
