@@ -19,7 +19,7 @@ import sys
 import tempfile
 import threading
 from typing import (Any, Callable, Dict, List, Mapping, NamedTuple, Optional,
-                    Pattern, Text, Sequence, Tuple)
+                    Pattern, Set, Text, Sequence, Tuple, Union)
 
 from . import git_tools
 
@@ -54,6 +54,8 @@ def _which(program: Text) -> Text:
 _TIDY_PATH = os.path.join(git_tools.HOOK_TOOLS_ROOT, 'data/tidy')
 _PRETTIER_RE = re.compile(r'^(?:[^\s:]+\s*)?[^\s:]+: (.*) \((\d+):(\d+)\)\s*$')
 _DIAGNOSTIC_RE = re.compile(r'^([^:\s]+):(\d+):(\d+): (.*)$')
+_OXC_MESSAGE_RE = re.compile(r'^\s*[x\u00d7!] (.*)$')
+_OXC_LOCATION_RE = re.compile(r'^\s*,-\[(.+):(\d+):(\d+)\]$')
 
 Options = Mapping[str, Any]
 ContentsCallback = Callable[[str], bytes]
@@ -151,6 +153,73 @@ def _process_diagnostics_output(
                 col=int(match.group(3)) or None,
             ))
     return diagnostics
+
+
+def _write_files(root: str, files: Mapping[str, bytes]) -> None:
+    '''Writes |files| under |root|, keeping their relative paths.'''
+    for filename, contents in files.items():
+        path = os.path.join(root, filename)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'wb') as outfile:
+            outfile.write(contents)
+
+
+def _parse_oxc_diagnostics(
+        output: str,
+        files: Mapping[str, bytes]) -> Dict[str, List[Diagnostic]]:
+    '''Parses the graphical diagnostics that Oxc tools print.
+
+    Each diagnostic starts with a "x <message>" line and points to its
+    location with a ",-[<path>:<line>:<col>]" line.
+    '''
+    diagnostics: Dict[str, List[Diagnostic]] = {}
+    message = ''
+    for line in output.split('\n'):
+        message_match = _OXC_MESSAGE_RE.match(line)
+        if message_match:
+            message = message_match.group(1)
+            continue
+        location_match = _OXC_LOCATION_RE.match(line)
+        if not location_match or location_match.group(1) not in files:
+            continue
+        filename = location_match.group(1)
+        lines = files[filename].decode('utf-8').split('\n')
+        lineno = int(location_match.group(2))
+        diagnostics.setdefault(filename, []).append(
+            Diagnostic(
+                message,
+                filename=filename,
+                lineno=lineno,
+                line=(lines[lineno - 1].rstrip()
+                      if lineno <= len(lines) else ''),
+                col=int(location_match.group(3)) or None,
+            ))
+    return diagnostics
+
+
+def _check_oxfmt_output(filename: str, contents: bytes,
+                        new_contents: bytes) -> None:
+    '''Rejects Oxfmt output that changes what the code means.
+
+    Oxfmt rewrites the Vue `>>>` deep combinator in SCSS as `> > >`, which
+    selects different elements, so the file must use `::v-deep` instead.
+    '''
+    if new_contents.count(b'>>>') >= contents.count(b'>>>'):
+        return
+    lines = contents.decode('utf-8').split('\n')
+    raise LinterException(
+        'Oxfmt errors',
+        fixable=False,
+        diagnostics=[
+            Diagnostic(
+                ('Oxfmt changes the >>> combinator in SCSS into > > >. '
+                 'Use ::v-deep instead.'),
+                filename=filename,
+                lineno=lineno,
+                line=line.rstrip(),
+                col=line.index('>>>') + 1,
+            ) for lineno, line in enumerate(lines, start=1) if '>>>' in line
+        ])
 
 
 def _custom_command(command: Text, filename: Text,
@@ -341,6 +410,10 @@ class Linter:
     '''An abstract Linter.'''
     # pylint: disable=R0903
 
+    # A batch linter implements run_batch(), which lints every file in a
+    # single call, and the runner calls it instead of run_one().
+    batch = False
+
     def __init__(self) -> None:
         pass
 
@@ -354,6 +427,18 @@ class Linter:
         '''Runs the linter against a subset of files.'''
         del filenames, contents_callback  # unused
         return MultipleResults(new_contents={}, original_contents={})
+
+    def run_batch(
+        self, files: Mapping[str, bytes]
+    ) -> Mapping[str, Union[SingleResult, LinterException]]:
+        '''Runs the linter against all |files| at once.'''
+        results: Dict[str, Union[SingleResult, LinterException]] = {}
+        for filename, contents in files.items():
+            try:
+                results[filename] = self.run_one(filename, contents)
+            except LinterException as lex:
+                results[filename] = lex
+        return results
 
     @property
     def name(self) -> Text:
@@ -801,9 +886,10 @@ class HTMLLinter(Linter):
 
 
 class PHPLinter(Linter):
-    '''Runs the PHP Code Beautifier.'''
-
+    '''Runs the PHP Code Sniffer and the PHP Code Beautifier.'''
     # pylint: disable=R0903
+
+    batch = True
 
     def __init__(self, options: Optional[Options] = None) -> None:
         super().__init__()
@@ -812,60 +898,182 @@ class PHPLinter(Linter):
             'standard',
             os.path.join(git_tools.HOOK_TOOLS_ROOT,
                          'data/phpcbf/Standards/OmegaUp/ruleset.xml'))
-        self.__common_args = ['--encoding=utf-8', f'--standard={standard}']
+        self.__common_args = [
+            '--encoding=utf-8',
+            f'--standard={standard}',
+            f'--parallel={os.cpu_count() or 1}',
+        ]
 
-    def run_one(self, filename: str, contents: bytes) -> SingleResult:
-        args = ([_which('phpcbf')] + self.__common_args
-                + [f'--stdin-path={filename}'])
+    def _phpcs(self, paths: Mapping[str, str],
+               files: Mapping[str, bytes]) -> Dict[str, List[Diagnostic]]:
+        '''Runs phpcs once and groups its diagnostics by filename.'''
+        args = ([_which('phpcs'), '-s', '-q', '--report=emacs']
+                + self.__common_args + list(paths))
         logging.debug('lint_php: Running %s', shlex.join(args))
         result = subprocess.run(args,
-                                input=contents,
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE,
                                 check=False)
-
-        if result.returncode != 0:
+        diagnostics: Dict[str, List[Diagnostic]] = {}
+        if result.returncode == 0:
+            return diagnostics
+        output = result.stdout.decode('utf-8', errors='replace')
+        for line in output.split('\n'):
+            match = _DIAGNOSTIC_RE.match(line.strip())
+            if not match or match.group(1) not in paths:
+                continue
+            filename = paths[match.group(1)]
+            lines = files[filename].decode('utf-8').split('\n')
+            lineno = int(match.group(2))
+            diagnostics.setdefault(filename, []).append(
+                Diagnostic(
+                    match.group(4),
+                    filename=filename,
+                    lineno=lineno,
+                    line=(lines[lineno - 1].rstrip()
+                          if lineno <= len(lines) else ''),
+                    col=int(match.group(3)) or None,
+                ))
+        if not diagnostics:
             logging.debug('lint_php: Return code %d, stderr = %s',
                           result.returncode, result.stderr)
-            if not result.stdout:
-                # phpcbf returns 1 if there was no change to the file. If there
-                # was an actual error, there won't be anything in stdout.
-                raise LinterException(result.stderr.decode('utf-8'))
-
-        new_contents = result.stdout
-
-        if new_contents != contents:
-            # If phpcbf was able to fix anything, let's go with that instead of
-            # running phpcs. Otherwise, phpcs will return non-zero and the
-            # suggestions won't be used.
-            return SingleResult(new_contents, ['php'])
-
-        # Even if phpcbf didn't find anything, phpcs might.
-        args = ([_which('phpcs'), '-s', '-q'] + self.__common_args
-                + [f'--stdin-path={filename}', '--report=emacs'])
-        logging.debug('lint_php: Running %s', shlex.join(args))
-        result = subprocess.run(args,
-                                input=contents,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE,
-                                check=False)
-
-        if result.returncode != 0:
-            logging.debug('lint_php: Return code %d, stdout = %s, stderr = %s',
-                          result.returncode, result.stdout, result.stderr)
             raise LinterException(
-                'phpcs lint errors',
-                fixable=False,
-                diagnostics=_process_diagnostics_output(
-                    filename,
-                    lines=contents.decode('utf-8').split('\n'),
-                    output=result.stdout.decode('utf-8').strip()))
+                result.stderr.decode('utf-8', errors='replace') or output)
+        return diagnostics
 
-        return SingleResult(new_contents, ['php'])
+    def run_batch(
+        self, files: Mapping[str, bytes]
+    ) -> Dict[str, Union[SingleResult, LinterException]]:
+        '''Runs phpcs on all files, then phpcbf on the files that fail.'''
+        results: Dict[str, Union[SingleResult, LinterException]] = {
+            filename: SingleResult(contents, ['php'])
+            for filename, contents in files.items()
+        }
+        with tempfile.TemporaryDirectory(prefix='php_linter_') as tmpdir:
+            tmpdir = os.path.realpath(tmpdir)
+            paths: Dict[str, str] = {}
+            for filename, contents in files.items():
+                path = os.path.join(tmpdir, filename)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, 'wb') as phpfile:
+                    phpfile.write(contents)
+                paths[path] = filename
+            diagnostics = self._phpcs(paths, files)
+            if not diagnostics:
+                return results
+            failing = [
+                path for path, filename in paths.items()
+                if filename in diagnostics
+            ]
+            args = [_which('phpcbf')] + self.__common_args + failing
+            logging.debug('lint_php: Running %s', shlex.join(args))
+            result = subprocess.run(args,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                    check=False)
+            # phpcbf returns 1 when it fixed something and 2 when it could not
+            # fix everything. Any other non-zero code is an error.
+            if result.returncode not in (0, 1, 2):
+                raise LinterException(
+                    result.stderr.decode('utf-8', errors='replace')
+                    or result.stdout.decode('utf-8', errors='replace'))
+            for path in failing:
+                filename = paths[path]
+                with open(path, 'rb') as phpfile:
+                    new_contents = phpfile.read()
+                if new_contents != files[filename]:
+                    # If phpcbf was able to fix anything, go with that. The
+                    # remaining phpcs errors show up after the fix is applied.
+                    results[filename] = SingleResult(new_contents, ['php'])
+                else:
+                    results[filename] = LinterException(
+                        'phpcs lint errors',
+                        fixable=False,
+                        diagnostics=diagnostics[filename])
+        return results
+
+    def run_one(self, filename: str, contents: bytes) -> SingleResult:
+        result = self.run_batch({filename: contents})[filename]
+        if isinstance(result, LinterException):
+            raise result
+        return result
 
     @property
     def name(self) -> Text:
         return 'php'
+
+
+def _mypy_groups(filenames: Sequence[str]) -> List[List[str]]:
+    '''Splits |filenames| so that no group has two files with one module name.
+
+    mypy stops with "Duplicate module named" when two of its arguments map to
+    the same module, so files like a/utils.py and b/utils.py go to different
+    groups. A module name ends with the file stem, or with the directory name
+    for an __init__.py, so files with different last components never collide.
+    '''
+    groups: List[Tuple[Set[str], List[str]]] = []
+    for filename in filenames:
+        name = os.path.splitext(os.path.basename(filename))[0]
+        if name == '__init__':
+            name = os.path.basename(os.path.dirname(filename))
+        for names, group in groups:
+            if name not in names:
+                names.add(name)
+                group.append(filename)
+                break
+        else:
+            groups.append(({name}, [filename]))
+    return [group for _, group in groups]
+
+
+def _run_mypy(filenames: Sequence[str],
+              contents_callback: ContentsCallback) -> List[Diagnostic]:
+    '''Runs one mypy process over |filenames|.'''
+    args = [
+        _which('python3'),
+        '-m',
+        'mypy',
+        '--show-column-numbers',
+        '--strict',
+        '--no-incremental',
+        '--follow-imports=silent',
+        *filenames,
+    ]
+    logging.debug('lint_python: Running %s', args)
+    result = subprocess.run(args,
+                            check=False,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            universal_newlines=True)
+    if result.returncode == 0:
+        return []
+    diagnostics: List[Diagnostic] = []
+    lines: Dict[str, List[str]] = {}
+    for line in result.stdout.split('\n'):
+        match = _DIAGNOSTIC_RE.match(line.strip())
+        if not match:
+            continue
+        filename = os.path.normpath(match.group(1))
+        if filename not in filenames:
+            # Some diagnostics will refer to other code locations, maybe in
+            # other files.
+            continue
+        if filename not in lines:
+            lines[filename] = contents_callback(filename).decode(
+                'utf-8').split('\n')
+        lineno = int(match.group(2))
+        diagnostics.append(
+            Diagnostic(
+                f'[mypy] {match.group(4)}',
+                filename=filename,
+                lineno=lineno,
+                line=(lines[filename][lineno - 1].rstrip()
+                      if lineno <= len(lines[filename]) else ''),
+                col=int(match.group(3)) or None,
+            ))
+    if not diagnostics:
+        raise LinterException(result.stdout, fixable=False)
+    return diagnostics
 
 
 class PythonLinter(Linter):
@@ -941,37 +1149,25 @@ class PythonLinter(Linter):
                                                 cpe.output.strip(),
                                                 toolname='pylint'))
 
-            if self.__options.get('mypy', False):
-                args = [
-                    _which('python3'),
-                    '-m',
-                    'mypy',
-                    '--show-column-numbers',
-                    '--strict',
-                    '--no-incremental',
-                    '--follow-imports=silent',
-                    filename,
-                ]
-                try:
-                    logging.debug('lint_python: Running %s', args)
-                    subprocess.run(args,
-                                   check=True,
-                                   stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT,
-                                   universal_newlines=True)
-                except subprocess.CalledProcessError as cpe:
-                    diagnostics.extend(
-                        _process_diagnostics_output(filename,
-                                                    lines,
-                                                    cpe.output.strip(),
-                                                    toolname='mypy'))
-
         if diagnostics:
             diagnostics.sort(key=lambda d: d.lineno or 0)
             raise LinterException('Python lint errors',
                                   fixable=False,
                                   diagnostics=diagnostics)
         return SingleResult(contents, [])
+
+    def run_all(self, filenames: Sequence[str],
+                contents_callback: ContentsCallback) -> MultipleResults:
+        if not self.__options.get('mypy', False):
+            return MultipleResults(new_contents={}, original_contents={})
+        diagnostics: List[Diagnostic] = []
+        for group in _mypy_groups(filenames):
+            diagnostics.extend(_run_mypy(group, contents_callback))
+        if diagnostics:
+            raise LinterException('Python lint errors',
+                                  fixable=False,
+                                  diagnostics=diagnostics)
+        return MultipleResults(new_contents={}, original_contents={})
 
     @property
     def name(self) -> Text:
@@ -1115,6 +1311,67 @@ class EslintLinter(Linter):
     @property
     def name(self) -> Text:
         return 'eslint'
+
+
+class OxfmtLinter(Linter):
+    '''Runs the Oxfmt formatter once over all files.'''
+    # pylint: disable=R0903
+
+    batch = True
+
+    def __init__(self, options: Optional[Options] = None) -> None:
+        super().__init__()
+        self.__options = options or {}
+
+    def run_batch(
+        self, files: Mapping[str, bytes]
+    ) -> Dict[str, Union[SingleResult, LinterException]]:
+        config = os.path.abspath(
+            self.__options.get(
+                'config',
+                os.path.join(git_tools.HOOK_TOOLS_ROOT, 'data/oxfmtrc.json')))
+        with tempfile.TemporaryDirectory(prefix='oxfmt_linter_') as tmpdir:
+            _write_files(tmpdir, files)
+            args = [_which('oxfmt'), f'--config={config}', *files]
+            logging.debug('lint_oxfmt: Running %s', args)
+            # Running from |tmpdir| keeps the project's ignore files from
+            # skipping the files that were explicitly requested.
+            result = subprocess.run(args,
+                                    check=False,
+                                    cwd=tmpdir,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT,
+                                    universal_newlines=True)
+            diagnostics = _parse_oxc_diagnostics(result.stdout, files)
+            if result.returncode != 0 and not diagnostics:
+                raise LinterException(result.stdout, fixable=False)
+            results: Dict[str, Union[SingleResult, LinterException]] = {}
+            for filename, contents in files.items():
+                if filename in diagnostics:
+                    results[filename] = LinterException(
+                        'Oxfmt errors',
+                        fixable=False,
+                        diagnostics=diagnostics[filename])
+                    continue
+                with open(os.path.join(tmpdir, filename), 'rb') as formatted:
+                    new_contents = formatted.read()
+                try:
+                    _check_oxfmt_output(filename, contents, new_contents)
+                except LinterException as lex:
+                    results[filename] = lex
+                    continue
+                results[filename] = SingleResult(new_contents, ['oxfmt'])
+        return results
+
+    def run_one(self, filename: str, contents: bytes) -> SingleResult:
+        result = self.run_batch({filename: contents})[filename]
+        if isinstance(result, LinterException):
+            raise result
+        return result
+
+    @property
+    def name(self) -> Text:
+        return 'oxfmt'
 
 
 class CustomLinter(Linter):

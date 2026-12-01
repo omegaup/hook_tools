@@ -28,6 +28,11 @@ linters soportados (con sus respectivas opciones) son:
 * `json`: Corre el linter de [Prettier](https://prettier.io).
 * `karel`: Corre el linter de [Prettier](https://prettier.io).
 * `markdown`: Corre el linter de [Prettier](https://prettier.io).
+* `oxfmt`: Corre el formateador [Oxfmt](https://oxc.rs/docs/guide/usage/formatter)
+  una sola vez sobre todos los archivos. Es una alternativa a los linters que
+  usan Prettier, así que no se deben configurar ambos para los mismos archivos.
+  * `config`: Una cadena con la ruta del archivo de configuración de Oxfmt. Por
+    omisión usa las mismas opciones que Prettier en este proyecto.
 * `php`: Corre PHP Code Beautifier.
   * `standard`: Una cadena con la ruta del estándar de phpcbf.
 * `problematic-terms`: Busca términos problemáticos.

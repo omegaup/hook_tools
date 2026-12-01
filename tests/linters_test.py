@@ -5,6 +5,8 @@
 
 from __future__ import print_function
 
+import os
+import tempfile
 import unittest
 
 from omegaup_hook_tools import linters
@@ -128,6 +130,24 @@ class TestLinters(unittest.TestCase):
             linter.run_one('test.php', b'<?php\necho array("foo");'),
             linters.SingleResult(b'<?php\necho [\'foo\'];\n', ['php']))
 
+        clean = b'<?php\necho [\'foo\'];\n'
+        unfixable = b'<?php\neval(\'return 1;\');\n'
+        results = linter.run_batch({
+            'clean.php': clean,
+            'src/fixable.php': b'<?php\necho array("foo");',
+            'unfixable.php': unfixable,
+        })
+        self.assertEqual(results['clean.php'],
+                         linters.SingleResult(clean, ['php']))
+        self.assertEqual(results['src/fixable.php'],
+                         linters.SingleResult(clean, ['php']))
+        error = results['unfixable.php']
+        assert isinstance(error, linters.LinterException)
+        self.assertFalse(error.fixable)
+        self.assertEqual(
+            [(d.filename, d.lineno, d.line) for d in error.diagnostics],
+            [('unfixable.php', 2, 'eval(\'return 1;\');')])
+
     def test_python(self) -> None:
         """Tests PythonLinter."""
 
@@ -168,6 +188,73 @@ class TestLinters(unittest.TestCase):
             ),
         ])
 
+
+    def test_python_mypy(self) -> None:
+        """Tests that PythonLinter checks all files with mypy."""
+
+        linter = linters.PythonLinter({'mypy': True})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            files = {
+                os.path.join(tmpdir, 'a', 'utils.py'): b'X: int = 1\n',
+                os.path.join(tmpdir, 'b', 'utils.py'): b'Y: int = "y"\n',
+                os.path.join(tmpdir, 'main.py'): b'Z: str = "z"\n',
+            }
+            for filename, contents in files.items():
+                os.makedirs(os.path.dirname(filename), exist_ok=True)
+                with open(filename, 'wb') as pyfile:
+                    pyfile.write(contents)
+
+            with self.assertRaisesRegex(linters.LinterException,
+                                        'Python lint errors') as lex:
+                linter.run_all(list(files), files.__getitem__)
+            self.assertEqual(
+                [(d.filename, d.lineno, d.line)
+                 for d in lex.exception.diagnostics],
+                [(os.path.join(tmpdir, 'b', 'utils.py'), 1, 'Y: int = "y"')])
+
+    def test_oxfmt(self) -> None:
+        """Tests OxfmtLinter."""
+
+        linter = linters.OxfmtLinter()
+
+        results = linter.run_batch({
+            'a.js': b'const a = {b:"c"}\n',
+            'src/b.ts': b'let x:number=1\n',
+            'c.vue': (b'<template>\n<div  :a="b">hi</div>\n</template>\n'),
+            'd.css': b'a{color:red}\n',
+            'bad.js': b'const = ;\n',
+            'deep.scss': b'.a >>> .b {\n  color: red;\n}\n',
+            'deep.css': b'.a >>> .b {\n  color: red;\n}\n',
+        })
+        css = results['deep.css']
+        assert isinstance(css, linters.LinterException)
+        self.assertEqual([(d.filename, d.lineno, d.col)
+                          for d in css.diagnostics], [('deep.css', 1, 5)])
+        deep = results['deep.scss']
+        assert isinstance(deep, linters.LinterException)
+        self.assertEqual([(d.filename, d.lineno, d.col)
+                          for d in deep.diagnostics], [('deep.scss', 1, 4)])
+        self.assertEqual(results['a.js'],
+                         linters.SingleResult(b"const a = { b: 'c' };\n",
+                                              ['oxfmt']))
+        self.assertEqual(results['src/b.ts'],
+                         linters.SingleResult(b'let x: number = 1;\n',
+                                              ['oxfmt']))
+        self.assertEqual(
+            results['c.vue'],
+            linters.SingleResult(
+                b'<template>\n  <div :a="b">hi</div>\n</template>\n',
+                ['oxfmt']))
+        self.assertEqual(
+            results['d.css'],
+            linters.SingleResult(b'a {\n  color: red;\n}\n', ['oxfmt']))
+        error = results['bad.js']
+        assert isinstance(error, linters.LinterException)
+        self.assertEqual(
+            [(d.filename, d.lineno, d.col, d.message)
+             for d in error.diagnostics],
+            [('bad.js', 1, 7, 'Unexpected token')])
 
 if __name__ == '__main__':
     unittest.main()
