@@ -15,7 +15,7 @@ import re
 import sys
 import traceback
 from typing import (Any, Callable, Dict, Iterator, List, Mapping, Optional,
-                    Sequence, Set, Text, Tuple)
+                    Sequence, Set, Text, Tuple, Union)
 
 from . import linters, git_tools
 
@@ -29,6 +29,8 @@ _LINTER_MAPPING: Dict[Text, LinterFactory] = {
     'json': linters.JsonLinter,
     'karel': linters.KarelLinter,
     'markdown': linters.MarkdownLinter,
+    'oxfmt': linters.OxfmtLinter,
+    'oxlint': linters.OxlintLinter,
     'php': linters.PHPLinter,
     'problematic-terms': linters.ProblematicTermsLinter,
     'python': linters.PythonLinter,
@@ -52,39 +54,81 @@ class DiagnosticsOutput(enum.Enum):
         return (DiagnosticsOutput.STDERR, DiagnosticsOutput.GITHUB)
 
 
-def _run_linter_one(
-        linter: linters.Linter, filename: Text, contents: bytes,
+def _linter_error(filename: Text) -> linters.LinterException:
+    '''Wraps the exception being handled in a LinterException.'''
+    exc_type, exc_value, exc_traceback = sys.exc_info()
+    return linters.LinterException(
+        'Linter error',
+        fixable=False,
+        diagnostics=[
+            linters.Diagnostic(
+                message=''.join(
+                    traceback.format_exception(exc_type, exc_value,
+                                               exc_traceback)),
+                filename=filename,
+            ),
+        ],
+    )
+
+
+def _report_linter_one(
+        filename: Text, contents: bytes,
+        result: Union[linters.SingleResult, linters.LinterException],
         validate_only: bool,
         diagnostics_output: DiagnosticsOutput) -> Tuple[Optional[Text], bool]:
-    '''Runs the linter against one file.'''
-    try:
-        try:
-            new_contents, violations = linter.run_one(filename, contents)
-        except linters.LinterException:
-            raise
-        except:  # noqa: bare-except
-            exc_type, exc_value, exc_traceback = sys.exc_info()
-            raise linters.LinterException(
-                'Linter error',
-                fixable=False,
-                diagnostics=[
-                    linters.Diagnostic(
-                        message=''.join(
-                            traceback.format_exception(exc_type, exc_value,
-                                                       exc_traceback)),
-                        filename=filename,
-                    ),
-                ],
-            ) from None
-    except linters.LinterException as lex:
-        _report_linter_exception(filename, lex, diagnostics_output)
-        return filename, lex.fixable
+    '''Reports the result of linting one file.'''
+    if isinstance(result, linters.LinterException):
+        _report_linter_exception(filename, result, diagnostics_output)
+        return filename, result.fixable
 
+    new_contents, violations = result
     if contents == new_contents:
         return None, False
 
     return _report_linter_results(filename, new_contents, validate_only,
                                   violations, True)
+
+
+def _run_linter_one(
+        linter: linters.Linter, filename: Text, contents: bytes,
+        validate_only: bool,
+        diagnostics_output: DiagnosticsOutput) -> Tuple[Optional[Text], bool]:
+    '''Runs the linter against one file.'''
+    result: Union[linters.SingleResult, linters.LinterException]
+    try:
+        try:
+            result = linter.run_one(filename, contents)
+        except linters.LinterException:
+            raise
+        except:  # noqa: bare-except
+            raise _linter_error(filename) from None
+    except linters.LinterException as lex:
+        result = lex
+    return _report_linter_one(filename, contents, result, validate_only,
+                              diagnostics_output)
+
+
+def _run_linter_batch(
+        linter: linters.Linter, files: Mapping[Text, bytes],
+        validate_only: bool,
+        diagnostics_output: DiagnosticsOutput
+) -> List[Tuple[Optional[Text], bool]]:
+    '''Runs a batch linter against all files in one call.'''
+    try:
+        try:
+            results = linter.run_batch(files)
+        except linters.LinterException:
+            raise
+        except:  # noqa: bare-except
+            raise _linter_error(', '.join(files)) from None
+    except linters.LinterException as lex:
+        _report_linter_exception(', '.join(files), lex, diagnostics_output)
+        return [(filename, lex.fixable) for filename in files]
+    return [
+        _report_linter_one(filename, contents, results[filename],
+                           validate_only, diagnostics_output)
+        for filename, contents in files.items()
+    ]
 
 
 def _run_linter_all(
@@ -216,16 +260,20 @@ def _run_linter(
     logging.debug('%s: Running with %d threads', linter.name, args.jobs)
     files = dict((filename, git_tools.file_contents(args, _ROOT, filename))
                  for filename in filenames)
-    with concurrent.futures.ThreadPoolExecutor(
-            max_workers=args.jobs) as executor:
-        futures = [
-            executor.submit(_run_linter_one, linter, filename, contents,
-                            validate_only, diagnostics_output)
-            for filename, contents in files.items()
-        ]
-        results = [
-            f.result() for f in concurrent.futures.as_completed(futures)
-        ]
+    if linter.batch:
+        results = _run_linter_batch(linter, files, validate_only,
+                                    diagnostics_output)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=args.jobs) as executor:
+            futures = [
+                executor.submit(_run_linter_one, linter, filename, contents,
+                                validate_only, diagnostics_output)
+                for filename, contents in files.items()
+            ]
+            results = [
+                f.result() for f in concurrent.futures.as_completed(futures)
+            ]
     results.extend(
         _run_linter_all(args, linter, filenames, validate_only,
                         diagnostics_output))
@@ -328,6 +376,8 @@ def main() -> None:
         filtered_files = [
             filename for filename in filtered_files
             if all(not r.match(filename) for r in denylist)]
+        if not filtered_files:
+            continue
         local_violations, local_fixable = _run_linter(
             args, linter(options), filtered_files,
             validate_only, args.diagnostics_output)
