@@ -328,6 +328,8 @@ def main() -> None:
         filtered_files = [
             filename for filename in filtered_files
             if all(not r.match(filename) for r in denylist)]
+        if not filtered_files:
+            continue
         local_violations, local_fixable = _run_linter(
             args, linter(options), filtered_files,
             validate_only, args.diagnostics_output)
